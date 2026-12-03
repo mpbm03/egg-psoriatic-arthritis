@@ -351,7 +351,8 @@ def _run_loso(
 
             # Majority vote — uniform and duration
             cnt = Counter(y_pred)
-            uniform_pred = cnt.most_common(1)[0][0]
+            n_patho = int((np.asarray(y_pred) == 1).sum())
+            uniform_pred = 1 if 2 * n_patho > len(y_pred) else 0
 
             if "duration_sec" in df_test.columns:
                 dur = {0: 0.0, 1: 0.0}
