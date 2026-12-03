@@ -28,8 +28,8 @@ Two modes
                  grid search is not repeated for each permutation).
 
 Usage (from the project root):
-    python permutation_test_svm.py --mode reselect
-    python permutation_test_svm.py --mode fixed --n-perm 1000
+    python permutation_test_LOSO.py --mode reselect
+    python permutation_test_LOSO.py --mode fixed --n-perm 1000
 """
 
 import argparse
