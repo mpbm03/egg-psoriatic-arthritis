@@ -1,175 +1,172 @@
 """
-Permutation test for the aggregated LOSO subject-level Macro-F1 (KNN, k=2,
-Morlet similarity of EGG2 and EGG3 — the features and hyperparameters
-already established as optimal on the real data).
+Permutation test for the aggregated LOSO subject-level Macro-F1
+(SVM after feature selection).
 
-To keep this computationally feasible, each permutation retrains the model
-with the SAME fixed features and hyperparameters found on the real data,
-instead of re-running the full k-sweep and grid search for every
-permutation. This still tests the core question — "is the observed LOSO
-performance better than expected by chance?" — without the (impractical)
-cost of ~1000 full LOSO optimisations.
+Question tested: is the observed subject-level Macro-F1 higher than expected
+if the PsA / control labels carried no information? Labels are permuted at
+SUBJECT level (the class balance 13 vs 12 is preserved), the whole LOSO is
+rerun, and the Macro-F1 of each permutation is compared with the observed one.
 
-Usage
------
-Run from the project root after main.py has produced
-saved_models/df_features.joblib:
+Configuration taken from the real LOSO run (SVM, bestk_sweep):
+  - features : Morlet similarity of EGG2 and EGG3 (CH2_morlet_sim, CH3_morlet_sim),
+               selected in 25/25 folds (CH4_morlet_sim in 1/25 folds only)
+  - SVM      : C=0.1, kernel='rbf', gamma='auto' (the value chosen in 22/25 folds;
+               the other folds chose C=10 and/or kernel='linear')
+  - decision : strict majority (> 50 % of segments pathological; ties -> control)
 
-    python permutation_test_LOSO.py
+Two modes
+---------
+--mode fixed     Features are FIXED to the two Morlet features for every permutation.
+                 Cheap, but optimistic (anti-conservative): those two features were
+                 picked out of ~70 candidates BECAUSE they separate the real labels,
+                 and the permuted runs do not pay that "selection price".
+--mode reselect  Inside every LOSO fold of every permutation the features are
+                 selected again from the permuted labels: prepare_features
+                 (variance + correlation filter, label-independent, computed once per
+                 fold) followed by SelectKBest(f_classif, k=2). This is the fairer
+                 null and is the one to report. Hyper-parameters stay fixed (the
+                 grid search is not repeated for each permutation).
 
-Output
-------
-- Console: observed Macro-F1, permutation mean, and empirical p-value
-- loso_permutation_test_result.joblib — dict with observed_f1, permuted_f1s,
-  and p_value
-
-Available Functions
--------------------
-[Public]
-run
-    Compute the observed LOSO Macro-F1 on the real labels, then repeat the
-    same LOSO procedure N_PERMUTATIONS times with the subject labels
-    shuffled, and save the empirical p-value.
-run_single_loso
-    Run one full LOSO evaluation with fixed hyperparameters/features,
-    returning the subject-level aggregated Macro-F1.
-
-------------------
-[Private]
-
-------------------
+Usage (from the project root):
+    python permutation_test_svm.py --mode reselect
+    python permutation_test_svm.py --mode fixed --n-perm 1000
 """
 
-# ------------------------------------------------------------------------------------------------------------------- #
-# imports
-# ------------------------------------------------------------------------------------------------------------------- #
-from collections import Counter
+import argparse
+import warnings
 
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import Pipeline
+from joblib import Parallel, delayed
+from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.metrics import f1_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
 # ------------------------------------------------------------------------------------------------------------------- #
-# constants
+# configuration
 # ------------------------------------------------------------------------------------------------------------------- #
+DATA_PATH = "saved_models_out_NaN/df_features.joblib"
+OUT_PATH = "loso_permutation_test_svm.joblib"
 N_PERMUTATIONS = 1000
+SEED = 42
 
-# Fixed features and KNN hyperparameters used for every LOSO fold in the
-# permutation test. These are NOT re-optimised per permutation — they were
-# fixed beforehand to the values most frequently selected across the 25
-# per-subject LOSO models: for each of the 25 held-out subjects, KNN went
-# through its own hyperparameter grid search and feature selection, and
-# the values below are the mode (most common choice) across all 25 folds,
-# rather than the values from any single fold.
-FIXED_FEATURES = ["CH2_morlet_sim", "CH3_morlet_sim"]  # adjust if necessary
-FIXED_KNN_PARAMS = {
-    "n_neighbors": 7,
-    "metric": "manhattan",
-    "weights": "uniform",
-    "leaf_size": 10,
-    "p": 1,
-}
+FIXED_FEATURES = ["CH2_morlet_sim", "CH3_morlet_sim"]
+SVM_PARAMS = {"C": 0.1, "kernel": "rbf", "gamma": "auto"}
+# Parameters of the SVM that are NOT in the grid (see _build_model / MODELS_DICT), e.g.
+# {"class_weight": "balanced", "random_state": 0}. They must match the real run.
+SVM_EXTRA_PARAMS = {}
+K_SELECT = 2
+
+# same values as loso_evaluation.py
+VARIANCE_THRESHOLD = 0.0
+CORRELATION_THRESHOLD = 0.85
+EXCLUDE = {"label", "subject_id", "_is_clean", "start_index", "duration_sec", "n_segments_total"}
 
 
 # ------------------------------------------------------------------------------------------------------------------- #
-# public functions
+# helpers
 # ------------------------------------------------------------------------------------------------------------------- #
 
-def run_single_loso(df_features: pd.DataFrame, subjects: list,
-                     label_col: str = "label") -> float:
-    """
-    Run one full LOSO evaluation with fixed hyperparameters/features,
-    returning the subject-level aggregated Macro-F1.
-
-    :param df_features: feature table, one row per segment
-    :param subjects: list of subject IDs to iterate over (each held out once)
-    :param label_col: name of the label column
-    :return: subject-level aggregated Macro-F1
-    """
-    y_true_subj = []
-    y_pred_subj = []
-
-    for test_subject in subjects:
-        df_train = df_features[df_features["subject_id"] != test_subject]
-        df_test  = df_features[df_features["subject_id"] == test_subject]
-
-        X_train = df_train[FIXED_FEATURES].values
-        y_train = df_train[label_col].values
-        X_test  = df_test[FIXED_FEATURES].values
-
-        pipe = Pipeline([
-            ("scaler", StandardScaler()),
-            ("clf", KNeighborsClassifier(**FIXED_KNN_PARAMS)),
-        ])
-        pipe.fit(X_train, y_train)
-        y_pred_segs = pipe.predict(X_test)
-
-        # majority vote → subject-level prediction
-        cnt = Counter(y_pred_segs)
-        subject_pred = cnt.most_common(1)[0][0]
-        true_label = int(df_test[label_col].mode()[0])
-
-        y_true_subj.append(true_label)
-        y_pred_subj.append(subject_pred)
-
-    return f1_score(y_true_subj, y_pred_subj, average="macro", zero_division=0)
+def _make_model(mode: str) -> Pipeline:
+    steps = [("scaler", StandardScaler())]
+    if mode == "reselect":
+        steps.append(("selector", SelectKBest(f_classif, k=K_SELECT)))
+    steps.append(("clf", SVC(**SVM_PARAMS, **SVM_EXTRA_PARAMS)))
+    return Pipeline(steps)
 
 
-def run() -> None:
-    """
-    Compute the observed LOSO Macro-F1 on the real labels, then repeat the
-    same LOSO procedure N_PERMUTATIONS times with the subject labels
-    shuffled, and save the empirical p-value.
-    """
-    df_features = joblib.load("saved_models/df_features.joblib")
-    subjects = sorted(df_features["subject_id"].unique())
+def _build_folds(df: pd.DataFrame, subjects: list, mode: str) -> list:
+    """Label-independent part of every LOSO fold, computed once."""
+    feat_cols = [c for c in df.columns if c not in EXCLUDE]
+    if mode == "reselect":
+        from ml.feature_selection import prepare_features  # project module
 
-    # ── observed value, with the original labels ───────────────────────────
-    observed_f1 = run_single_loso(df_features, subjects)
-    print(f"Observed Macro-F1 (real labels): {observed_f1:.4f}")
+    folds = []
+    for s in subjects:
+        test_mask = (df["subject_id"] == s).values
+        train_mask = ~test_mask
+        if mode == "fixed":
+            X_tr = df.loc[train_mask, FIXED_FEATURES].values
+            X_te = df.loc[test_mask, FIXED_FEATURES].values
+        else:
+            X_tr_df, X_te_df = prepare_features(
+                df.loc[train_mask, feat_cols], df.loc[test_mask, feat_cols],
+                variance_threshold=VARIANCE_THRESHOLD,
+                correlation_threshold=CORRELATION_THRESHOLD,
+            )
+            X_tr, X_te = X_tr_df.values, X_te_df.values
+        folds.append((train_mask, test_mask, X_tr, X_te))
+    return folds
 
-    # ── subject → original label map, to shuffle correctly ─────────────────
-    subject_labels = (
-        df_features.drop_duplicates("subject_id")
-        .set_index("subject_id")["label"]
-    )
 
-    permuted_f1s = []
-    rng = np.random.default_rng(seed=42)
+def _loso(folds: list, y_seg: np.ndarray, mode: str):
+    """One full LOSO with the given segment labels -> (subject-level Macro-F1, n correct)."""
+    y_true, y_pred = [], []
+    for train_mask, test_mask, X_tr, X_te in folds:
+        model = _make_model(mode)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.fit(X_tr, y_seg[train_mask])
+        seg_pred = model.predict(X_te)
+        # strict majority: pathological only if MORE than 50 % of the segments are
+        y_pred.append(int(2 * int((seg_pred == 1).sum()) > len(seg_pred)))
+        y_true.append(int(y_seg[test_mask][0]))
+    f1 = f1_score(y_true, y_pred, average="macro", zero_division=0)
+    return f1, int(np.sum(np.array(y_true) == np.array(y_pred)))
 
-    for i in range(N_PERMUTATIONS):
-        shuffled_labels = subject_labels.sample(frac=1, random_state=rng.integers(1e9))
-        shuffled_labels.index = subject_labels.index  # reassign to the same subjects
 
-        df_perm = df_features.copy()
-        df_perm["label"] = df_perm["subject_id"].map(shuffled_labels)
-
-        f1_perm = run_single_loso(df_perm, subjects)
-        permuted_f1s.append(f1_perm)
-
-        if (i + 1) % 50 == 0:
-            print(f"  [{i+1}/{N_PERMUTATIONS}] permutations completed")
-
-    permuted_f1s = np.array(permuted_f1s)
-    p_value = np.mean(permuted_f1s >= observed_f1)
-
-    print(f"\nObserved Macro-F1: {observed_f1:.4f}")
-    print(f"Permutation mean: {permuted_f1s.mean():.4f}")
-    print(f"Empirical p-value: {p_value:.4f}")
-
-    joblib.dump(
-        {"observed_f1": observed_f1, "permuted_f1s": permuted_f1s, "p_value": p_value},
-        "loso_permutation_test_result.joblib"
-    )
+def _one_permutation(seed_seq, folds, codes, subject_labels, mode) -> float:
+    rng = np.random.default_rng(seed_seq)
+    permuted = rng.permutation(subject_labels)      # shuffle labels across SUBJECTS
+    return _loso(folds, permuted[codes], mode)[0]
 
 
 # ------------------------------------------------------------------------------------------------------------------- #
-# entry point
+# main
 # ------------------------------------------------------------------------------------------------------------------- #
+
+def run(mode: str, n_perm: int, n_jobs: int, data_path: str, out_path: str) -> None:
+    df = joblib.load(data_path)
+    subjects = sorted(df["subject_id"].unique())
+    codes = pd.Categorical(df["subject_id"], categories=subjects).codes     # row -> subject index
+    subject_labels = (df.groupby("subject_id")["label"]
+                      .agg(lambda s: int(s.mode()[0])).loc[subjects].values)
+
+    folds = _build_folds(df, subjects, mode)
+
+    observed_f1, observed_correct = _loso(folds, subject_labels[codes], mode)
+    print(f"Mode: {mode}  |  subjects: {len(subjects)}  |  permutations: {n_perm}")
+    print(f"Observed (fixed configuration): Macro-F1 = {observed_f1:.4f}, correct = {observed_correct}/{len(subjects)}")
+    print("  -> compare with the real LOSO (20/25, Macro-F1 0.799); small differences are expected because "
+          "3 folds used C=10 and/or a linear kernel, and 1 fold used 3 features.")
+
+    seeds = np.random.SeedSequence(SEED).spawn(n_perm)
+    permuted_f1s = np.array(Parallel(n_jobs=n_jobs)(
+        delayed(_one_permutation)(ss, folds, codes, subject_labels, mode) for ss in seeds
+    ))
+
+    # +1 correction: the observed labelling is itself one of the possible permutations
+    p_value = (1 + np.sum(permuted_f1s >= observed_f1 - 1e-12)) / (1 + n_perm)
+
+    print(f"\nPermuted Macro-F1: mean = {permuted_f1s.mean():.4f}, "
+          f"95th percentile = {np.percentile(permuted_f1s, 95):.4f}, max = {permuted_f1s.max():.4f}")
+    print(f"Empirical p-value (>= observed, +1 corrected): {p_value:.4f}")
+
+    joblib.dump({"mode": mode, "observed_f1": observed_f1, "observed_correct": observed_correct,
+                 "permuted_f1s": permuted_f1s, "p_value": p_value, "n_permutations": n_perm},
+                out_path)
+    print(f"[save] {out_path}")
+
 
 if __name__ == "__main__":
-    run()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=["fixed", "reselect"], default="fixed")
+    ap.add_argument("--n-perm", type=int, default=N_PERMUTATIONS)
+    ap.add_argument("--n-jobs", type=int, default=-1)
+    ap.add_argument("--data", default=DATA_PATH)
+    ap.add_argument("--out", default=OUT_PATH)
+    args = ap.parse_args()
+    run(args.mode, args.n_perm, args.n_jobs, args.data, args.out)
