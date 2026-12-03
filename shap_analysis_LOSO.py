@@ -34,7 +34,7 @@ import seaborn as sns
 
 _HERE          = os.path.dirname(os.path.abspath(__file__))
 LOSO_SAVE_DIR  = os.path.join(_HERE, "loso_results")   # SAVE_DIR do loso_evaluation.py
-SAVE_DIR       = os.path.join(_HERE, "shap_analysis_loso_SVM_50")
+SAVE_DIR       = os.path.join(_HERE, "shap_analysis_loso_SVM")
 
 # 'full' ou 'bestk_sweep' — corresponde ao mode_slug usado no LOSO
 MODE_SLUG = "bestk_sweep"
