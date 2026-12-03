@@ -48,7 +48,7 @@ from sklearn.svm import SVC
 # ------------------------------------------------------------------------------------------------------------------- #
 # configuration
 # ------------------------------------------------------------------------------------------------------------------- #
-DATA_PATH = "saved_models_out_NaN/df_features.joblib"
+DATA_PATH = "saved_models/df_features.joblib"
 OUT_PATH = "loso_permutation_test_svm.joblib"
 N_PERMUTATIONS = 1000
 SEED = 42
